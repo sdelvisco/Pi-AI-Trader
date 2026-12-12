@@ -54,7 +54,7 @@ Pi-AI-Trader/
 ├── web/                            # Flask web dashboard
 │   ├── __init__.py
 │   ├── app.py                      # Application factory and entry point (Flask-SocketIO server)
-│   ├── universe.py                 # Trading-universe validation, Alpaca checks, rebalance guard
+│   ├── universe.py                 # Trading-universe validation, Alpaca checks, rebalance guard, name cache
 │   ├── routes/
 │   │   ├── __init__.py
 │   │   ├── dashboard.py            # HTML page routes (/, /logs, /performance, /settings)
@@ -416,6 +416,11 @@ Values below are taken from [`strategies/csharp/DualMomentumV2.cs`](strategies/c
 The universe is the shared file `/var/lib/tradingpi/headline-news-pipeline/universe.json`, shaped `{"Tickers": ["SPY", ...]}`. It follows the same "small shared JSON file" pattern as `aggregator-config.json`, with one difference: it is applied by **restarting lean-trader**, because adding a ticker needs `AddEquity()`, which only runs in `Initialize()`.
 
 - **Edit it** on the dashboard's `/settings` page, in the Trading Universe card. Each added ticker is checked with Alpaca first: it must be an active, tradable US equity, it must be fractionable, and it must have a price on the free IEX feed. Removals are staged too. **Save & apply** writes the whole list once. AGG (defensive asset) and SPY (absolute-momentum reference) are locked. The limit is 100 tickers.
+- **Name column**: the table shows each ticker's name exactly as Alpaca returns it in the asset's `name` field (e.g. `Apple Inc. Common Stock`); a dash (`—`) means no name is known. Names are display-only and live in a **separate** cache file, `/var/lib/tradingpi/headline-news-pipeline/universe-names.json` (`{"SPY": "...", ...}`), written atomically by `lean-web` only. It is never part of `universe.json`, and `universe-apply.path` watches `universe.json` by exact path, so writing the names cache never restarts lean-trader.
+  - `GET /api/universe` returns cached names only and never calls Alpaca, so the table draws at once.
+  - The page then calls `GET /api/universe/names`, which looks up only the missing names with the same asset call the add-check uses. Each call has a 3 s timeout, each request has a 10 s budget, calls are spaced at least 0.6 s apart (≈100/min at most), and only one lookup run happens at a time. The page repeats the request while names remain, so filling all 44 for the first time takes about 30 s, in the background. A failed lookup (404, error, timeout, or a name that is missing, empty, not a string, or longer than 200 characters) leaves the dash, is never written to the cache, and is not retried for 10 minutes (in memory only).
+  - **Validate & add** shows Alpaca's name next to the ticker (e.g. `AMD (Advanced Micro Devices, Inc. Common Stock) passed all checks…`), so you can see you typed the right symbol, and caches it.
+  - The cache is not pruned when a ticker is removed. If it is missing or corrupt it is treated as empty and refilled. Deleting it is safe.
 - **What applies it**: `universe-apply.path` (`PathChanged`) sees the atomic rename and starts `universe-apply.service`, which runs `systemctl try-restart lean-trader` as root. `lean-web` never calls `sudo` (its `NoNewPrivileges=true` stays on). `try-restart` does nothing if lean-trader is stopped; the new list is then used at its next start.
 - **When a save is refused**:
   - 409 if `/tmp/force_rebalance` is pending.

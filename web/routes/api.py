@@ -16,6 +16,7 @@ Endpoints:
   GET  /api/aggregator-mode  — current Signal Aggregator active mode
   POST /api/aggregator-mode  — set the Signal Aggregator active mode
   GET  /api/universe          — current trading universe (+ locked tickers, source)
+  GET  /api/universe/names     — look up + cache missing display names (Name column)
   POST /api/universe/validate — Alpaca checks for ONE candidate ticker
   POST /api/universe          — validate + atomically write the whole universe
                                 (applied by universe-apply.path restarting lean-trader)
@@ -740,6 +741,10 @@ def universe_get():
                          both C# consumers are on their built-in lists)
       fallback_reason -- why source is "default" (null otherwise)
       max_size        -- largest accepted universe
+      names           -- {ticker: display name} from the names cache ONLY
+                         (universe-names.json). Never calls Alpaca, so the
+                         table renders at once; tickers without a cached
+                         name are absent and filled by GET /api/universe/names.
     """
     try:
         current = uv.effective_universe(
@@ -754,7 +759,43 @@ def universe_get():
         "source": current["source"],
         "fallback_reason": current["fallback_reason"],
         "max_size": uv.UNIVERSE_MAX_TICKERS,
+        "names": _cached_names_for(current["tickers"]),
     })
+
+
+def _names_cache_path() -> Path:
+    """The display-name cache file (never the watched universe.json)."""
+    return Path(current_app.config["UNIVERSE_NAMES_CACHE_PATH"])
+
+
+def _cached_names_for(tickers: list[str]) -> dict:
+    """Cached names for the given tickers only (fail-safe read; never raises)."""
+    cached = uv.read_names_cache(_names_cache_path())
+    return {t: cached[t] for t in tickers if t in cached}
+
+
+@api_bp.route("/universe/names", methods=["GET"])
+def universe_names():
+    """
+    Fills in missing display names for the CURRENT universe (the same list
+    GET /api/universe returns). Called by the Settings page after the table
+    has rendered, so the table never waits on Alpaca.
+
+    Always 200 (names are display-only), with the backfill_names() result:
+      {"names", "looked_up", "failed", "skipped", "remaining", "busy", "error"}
+    Bounded: short per-call timeout, total time budget, throttled, one run
+    at a time. Writes only universe-names.json, and only when a new name
+    was found; universe.json is read, never written.
+    """
+    try:
+        current = uv.effective_universe(
+            current_app.config["UNIVERSE_CONFIG_PATH"], current_app.config["UNIVERSE_SEED_PATH"]
+        )
+    except uv.UniverseError as exc:
+        return jsonify({"names": {}, "looked_up": 0, "failed": [], "skipped": [], "remaining": [],
+                        "busy": False, "error": str(exc)})
+    result = uv.backfill_names(current["tickers"], _names_cache_path(), logger=current_app.logger)
+    return jsonify(result)
 
 
 @api_bp.route("/universe/validate", methods=["POST"])
@@ -762,8 +803,10 @@ def universe_validate():
     """
     Validates ONE candidate ticker before the UI adds it to the table.
     Body: {"ticker": "NVDA"}.
-    200 -> {"ticker", "ok", "checks": [{"name", "ok", "detail"}, ...]}
+    200 -> {"ticker", "ok", "name", "checks": [{"name", "ok", "detail"}, ...]}
            (ok=false still returns 200: the checks ran and some failed)
+           "name" is Alpaca's asset name (null if unavailable); when present
+           it is also cached in universe-names.json for the Name column.
     400 -> ticker syntax invalid
     503 -> Alpaca not configured/reachable (checks could not run)
     """
@@ -779,6 +822,11 @@ def universe_validate():
         result = uv.validate_candidate(ticker, logger=current_app.logger)
     except uv.UniverseError as exc:
         return jsonify({"status": "error", "message": str(exc)}), 503
+    # Cache the name from the asset response validate_candidate already
+    # fetched (no extra Alpaca call). store_names() skips the write when the
+    # name is null or unchanged, and logs rather than raises on failure.
+    if result.get("name"):
+        uv.store_names(_names_cache_path(), {ticker: result["name"]}, current_app.logger)
     return jsonify(result)
 
 
