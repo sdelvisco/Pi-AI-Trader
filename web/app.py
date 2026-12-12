@@ -101,6 +101,17 @@ def create_app() -> Flask:
         )
     )
 
+    # Display-name cache for the Settings page's Trading Universe "Name"
+    # column: {"SPY": "<Alpaca asset name>", ...}. Written only by lean-web
+    # (web/universe.py), read only by lean-web. Deliberately a DIFFERENT
+    # file from universe.json: services/universe-apply.path watches
+    # universe.json by exact path, so writing this file never restarts
+    # lean-trader. Not configurable on purpose (one fixed name, so it can
+    # never be pointed at the watched path by an env override).
+    app.config["UNIVERSE_NAMES_CACHE_PATH"] = (
+        app.config["UNIVERSE_CONFIG_PATH"].parent / "universe-names.json"
+    )
+
     # Repo seed copy of the universe (the one canonical seed; `make deploy`
     # installs it when universe.json does not exist yet). The portal shows
     # it when universe.json is missing or invalid, instead of keeping a

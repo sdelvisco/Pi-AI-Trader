@@ -8,7 +8,9 @@ only -- no new dependency. Run from the repo root with the project venv:
     venv/bin/python -m unittest discover -s tests -t . -v
 
 What is covered:
-  - GET  /api/universe           file / default(seed) sources
+  - GET  /api/universe           file / default(seed) sources, cached names
+  - GET  /api/universe/names     name backfill (cache, failures, budget,
+                                 throttle, never touches universe.json)
   - POST /api/universe/validate  the three Alpaca checks + base-URL rules
   - POST /api/universe           structural validation, unchanged, cooldown,
                                  rebalance/open-order guard (409/503),
@@ -62,6 +64,9 @@ class FakeAlpaca:
       /v2/orders               -> self.open_orders (200)
       /v2/calendar             -> self.calendar (200)
     Records every URL requested in self.urls.
+    self.asset_errors[T] makes /v2/assets/<T> fail instead: an int is
+    returned as that HTTP status, anything else (e.g. "timeout") raises
+    UniverseError the way the real helper does for network errors.
     """
 
     def __init__(self):
@@ -72,6 +77,9 @@ class FakeAlpaca:
         self.orders_status = 200
         # Default calendar: first trading day of the month is the 1st.
         self.calendar = None
+        self.asset_errors = {}
+        # Timeout passed with each call (None = the helper's default).
+        self.timeouts = []
 
     def add_good(self, ticker, exchange="NASDAQ"):
         """Registers a ticker that passes all three checks."""
@@ -81,12 +89,26 @@ class FakeAlpaca:
         }
         self.snapshots[ticker] = {"latestTrade": {"p": 123.45}, "dailyBar": {"c": 120.0}}
 
-    def __call__(self, url, env=None):
+    def add_named(self, ticker, name):
+        """Registers a ticker whose asset response carries this "name"."""
+        self.add_good(ticker)
+        self.assets[ticker]["name"] = name
+
+    def asset_urls(self):
+        return [u for u in self.urls if "/v2/assets/" in u]
+
+    def __call__(self, url, env=None, timeout=None):
         self.urls.append(url)
+        self.timeouts.append(timeout)
         path = url.split("://", 1)[1].split("/", 1)[1]
         path, _, query = path.partition("?")
         parts = path.split("/")
         if parts[:2] == ["v2", "assets"]:
+            error = self.asset_errors.get(parts[2])
+            if isinstance(error, int):
+                return error, {"message": "error"}
+            if error is not None:
+                raise uv.UniverseError(f"Could not reach Alpaca at example.test: {error}")
             asset = self.assets.get(parts[2])
             return (200, asset) if asset else (404, {"message": "not found"})
         if parts[:2] == ["v2", "stocks"] and parts[3] == "snapshot":
@@ -111,6 +133,7 @@ class UniverseApiTestBase(unittest.TestCase):
         tmp = Path(self.tmp.name)
         self.universe_path = tmp / "universe.json"
         self.force_path = tmp / "force_rebalance"
+        self.names_path = tmp / "universe-names.json"
 
         app = Flask(__name__)
         app.config.update(
@@ -120,6 +143,7 @@ class UniverseApiTestBase(unittest.TestCase):
             STRATEGY_SOURCE_PATH=STRATEGY_PATH,
             FORCE_REBALANCE_TRIGGER_PATH=self.force_path,
             UNIVERSE_APPLY_COOLDOWN_SECONDS=600,
+            UNIVERSE_NAMES_CACHE_PATH=self.names_path,
         )
         app.register_blueprint(api_bp, url_prefix="/api")
         self.client = app.test_client()
@@ -134,6 +158,14 @@ class UniverseApiTestBase(unittest.TestCase):
         env_patcher = mock.patch.dict(os.environ, ALPACA_ENV, clear=False)
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
+
+        # Name backfill: no real sleeping between lookups in tests, and no
+        # in-memory failure state carried over from another test.
+        interval_patcher = mock.patch.object(uv, "NAME_LOOKUP_MIN_INTERVAL_SECONDS", 0)
+        interval_patcher.start()
+        self.addCleanup(interval_patcher.stop)
+        uv.reset_name_failures()
+        self.addCleanup(uv.reset_name_failures)
 
         # "Now" = mid-month afternoon, well away from any rebalance window.
         self.set_now(datetime(2026, 11, 18, 14, 0, tzinfo=uv.EXCHANGE_TZ))
@@ -286,6 +318,282 @@ class ValidateTickerTests(UniverseApiTestBase):
             # patched here, so call it directly to check the refusal.
             with self.assertRaises(uv.UniverseError):
                 uv._auth_headers(os.environ)
+
+
+class UniverseNamesTests(UniverseApiTestBase):
+    """The Name column: names cache, backfill endpoint and add-validation."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_universe(["SPY", "AGG", "AAPL"])
+
+    def write_cache(self, data):
+        self.names_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def cache(self):
+        return json.loads(self.names_path.read_text(encoding="utf-8"))
+
+    def universe_snapshot(self):
+        """Bytes + nanosecond mtime of universe.json, to prove it is untouched."""
+        return self.universe_path.read_bytes(), self.universe_path.stat().st_mtime_ns
+
+    # -- GET /api/universe never calls Alpaca ------------------------------
+    def test_get_universe_returns_cached_names_without_alpaca(self):
+        self.write_cache({"SPY": "SPDR S&P 500 ETF Trust", "AAPL": "Apple Inc. Common Stock",
+                          "QQQ": "not in the universe"})
+        data = self.client.get("/api/universe").get_json()
+        # Only tickers in the universe; AGG has no cached name -> absent.
+        self.assertEqual(data["names"], {"SPY": "SPDR S&P 500 ETF Trust", "AAPL": "Apple Inc. Common Stock"})
+        self.assertEqual(self.alpaca.urls, [])
+
+    def test_get_universe_without_cache_file_has_empty_names(self):
+        data = self.client.get("/api/universe").get_json()
+        self.assertEqual(data["names"], {})
+        self.assertEqual(self.alpaca.urls, [])
+        self.assertFalse(self.names_path.exists())
+
+    # -- backfill --------------------------------------------------------
+    def test_backfill_with_full_cache_makes_no_alpaca_calls_and_no_write(self):
+        self.write_cache({"SPY": "S", "AGG": "A", "AAPL": "P"})
+        before = self.names_path.stat().st_mtime_ns
+        data = self.client.get("/api/universe/names").get_json()
+        self.assertEqual(data["names"], {"SPY": "S", "AGG": "A", "AAPL": "P"})
+        self.assertEqual(data["looked_up"], 0)
+        self.assertEqual(self.alpaca.urls, [])
+        self.assertEqual(self.names_path.stat().st_mtime_ns, before)
+
+    def test_missing_names_are_looked_up_cached_then_not_looked_up_again(self):
+        self.write_cache({"SPY": "SPDR S&P 500 ETF Trust"})
+        self.alpaca.add_named("AGG", "iShares Core U.S. Aggregate Bond ETF")
+        self.alpaca.add_named("AAPL", "Apple Inc. Common Stock")
+        before = self.universe_snapshot()
+
+        data = self.client.get("/api/universe/names").get_json()
+        self.assertEqual(data["names"], {
+            "SPY": "SPDR S&P 500 ETF Trust",
+            "AGG": "iShares Core U.S. Aggregate Bond ETF",
+            "AAPL": "Apple Inc. Common Stock",
+        })
+        self.assertEqual(data["looked_up"], 2)
+        # Only the missing two, via the same asset endpoint, short timeout.
+        self.assertEqual(self.alpaca.asset_urls(), [
+            "https://paper.example.test/v2/assets/AGG",
+            "https://paper.example.test/v2/assets/AAPL",
+        ])
+        self.assertEqual(set(self.alpaca.timeouts), {uv.NAME_LOOKUP_TIMEOUT_SECONDS})
+        self.assertEqual(self.cache()["AAPL"], "Apple Inc. Common Stock")
+        self.assertFalse(self.names_path.with_suffix(".json.tmp").exists())
+
+        # Second request: everything cached -> zero Alpaca calls.
+        self.alpaca.urls.clear()
+        data = self.client.get("/api/universe/names").get_json()
+        self.assertEqual(data["looked_up"], 0)
+        self.assertEqual(self.alpaca.urls, [])
+        # And GET /api/universe now serves them from the cache.
+        self.assertEqual(len(self.client.get("/api/universe").get_json()["names"]), 3)
+        self.assertEqual(self.alpaca.urls, [])
+        self.assertEqual(self.universe_snapshot(), before)
+
+    def test_one_failing_ticker_does_not_stop_the_others(self):
+        self.write_universe(["SPY", "AGG", "AAPL", "NF", "TMO", "BAD", "LONG", "EMPTY"])
+        self.alpaca.add_named("SPY", "SPDR S&P 500 ETF Trust")
+        self.alpaca.add_named("AAPL", "Apple Inc. Common Stock")
+        self.alpaca.add_named("BAD", 12345)          # non-string name
+        self.alpaca.add_named("LONG", "x" * 201)     # over 200 characters
+        self.alpaca.add_named("EMPTY", "   ")        # blank
+        self.alpaca.asset_errors["AGG"] = 500        # HTTP error
+        self.alpaca.asset_errors["TMO"] = "timeout"  # network error / timeout
+        # "NF" is not registered -> 404.
+        before = self.universe_snapshot()
+
+        response = self.client.get("/api/universe/names")
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data["names"], {"SPY": "SPDR S&P 500 ETF Trust", "AAPL": "Apple Inc. Common Stock"})
+        self.assertEqual(sorted(data["failed"]), ["AGG", "BAD", "EMPTY", "LONG", "NF", "TMO"])
+        self.assertEqual(data["looked_up"], 8)
+        # Nothing bad persisted: only the two good names are in the cache.
+        self.assertEqual(self.cache(), {"SPY": "SPDR S&P 500 ETF Trust", "AAPL": "Apple Inc. Common Stock"})
+        self.assertEqual(self.universe_snapshot(), before)
+
+        # Failed tickers are not retried right away (in-memory only).
+        self.alpaca.urls.clear()
+        data = self.client.get("/api/universe/names").get_json()
+        self.assertEqual(self.alpaca.urls, [])
+        self.assertEqual(data["looked_up"], 0)
+        self.assertEqual(sorted(data["skipped"]), ["AGG", "BAD", "EMPTY", "LONG", "NF", "TMO"])
+        self.assertEqual(data["remaining"], [])
+
+    def test_all_lookups_failing_writes_no_cache_file(self):
+        self.alpaca.asset_errors.update(SPY="timeout", AGG="timeout", AAPL=503)
+        data = self.client.get("/api/universe/names").get_json()
+        self.assertEqual(data["names"], {})
+        self.assertFalse(self.names_path.exists())
+
+    def test_missing_alpaca_config_returns_200_with_error_and_no_calls(self):
+        with mock.patch.dict(os.environ, {"ALPACA_KEY_ID": ""}):
+            response = self.client.get("/api/universe/names")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("ALPACA_KEY_ID", response.get_json()["error"])
+        self.assertEqual(self.alpaca.urls, [])
+
+    def test_backfill_stops_starting_lookups_when_budget_is_spent(self):
+        # Fake clock: each lookup "takes" 4 s. Budget 10 s, per-call timeout
+        # 3 s -> calls start at t=0 and t=4; at t=8, 8+3 > 10 so no more.
+        tickers = ["SPY", "AGG", "AAPL", "MSFT"]
+        for t in tickers:
+            self.alpaca.add_named(t, f"{t} name")
+        now = [0.0]
+        real_fake = self.alpaca
+
+        def slow_fake(url, env=None, timeout=None):
+            now[0] += 4
+            return real_fake(url, env, timeout)
+
+        with mock.patch.object(uv, "alpaca_get_json", slow_fake):
+            result = uv.backfill_names(tickers, self.names_path, env=ALPACA_ENV,
+                                       budget_seconds=10, clock=lambda: now[0], sleep=lambda s: None)
+        self.assertEqual(result["looked_up"], 2)
+        self.assertEqual(result["remaining"], ["AAPL", "MSFT"])
+        self.assertEqual(sorted(self.cache()), ["AGG", "SPY"])
+
+    def test_backfill_throttles_between_lookups(self):
+        tickers = ["SPY", "AGG", "AAPL"]
+        for t in tickers:
+            self.alpaca.add_named(t, f"{t} name")
+        sleeps = []
+        with mock.patch.object(uv, "NAME_LOOKUP_MIN_INTERVAL_SECONDS", 0.6):
+            uv.backfill_names(tickers, self.names_path, env=ALPACA_ENV,
+                              clock=lambda: 100.0, sleep=sleeps.append)
+        # Frozen clock -> a full interval is slept before each call but the first.
+        self.assertEqual(sleeps, [0.6, 0.6])
+
+    def test_second_concurrent_backfill_returns_busy_without_calls(self):
+        self.assertTrue(uv._backfill_lock.acquire(blocking=False))
+        try:
+            data = self.client.get("/api/universe/names").get_json()
+        finally:
+            uv._backfill_lock.release()
+        self.assertTrue(data["busy"])
+        self.assertEqual(self.alpaca.urls, [])
+
+    def test_only_valid_upper_case_tickers_build_urls(self):
+        with self.assertRaises(ValueError):
+            uv.fetch_asset_name("../orders", "https://paper.example.test", ALPACA_ENV)
+        with self.assertRaises(ValueError):
+            uv.fetch_asset_name("aapl", "https://paper.example.test", ALPACA_ENV)
+        # backfill_names silently ignores invalid entries.
+        uv.backfill_names(["../x", "spy", "AAPL"], self.names_path, env=ALPACA_ENV)
+        self.assertEqual(self.alpaca.asset_urls(), ["https://paper.example.test/v2/assets/AAPL"])
+
+    # -- cache file robustness -------------------------------------------
+    def test_corrupt_or_wrong_shape_cache_is_treated_as_empty(self):
+        for content in ("{ nope", "", "[\"SPY\"]", "\"SPY\"", "null", "42", "\xff\xfe"):
+            with self.subTest(content=content):
+                self.names_path.write_text(content, encoding="latin-1")
+                self.assertEqual(uv.read_names_cache(self.names_path), {})
+                data = self.client.get("/api/universe").get_json()
+                self.assertEqual(data["names"], {})
+
+    def test_bad_entries_in_cache_are_dropped_individually(self):
+        self.write_cache({"SPY": "SPDR S&P 500 ETF Trust", "AGG": None, "aapl": "lower-case key",
+                          "QQQ": ["list"], "DIA": "", "IWM": "y" * 201})
+        self.assertEqual(uv.read_names_cache(self.names_path), {"SPY": "SPDR S&P 500 ETF Trust"})
+
+    def test_backfill_over_corrupt_cache_rewrites_it_cleanly(self):
+        self.names_path.write_text("{ nope", encoding="utf-8")
+        self.alpaca.add_named("SPY", "SPDR S&P 500 ETF Trust")
+        self.client.get("/api/universe/names")
+        self.assertEqual(self.cache()["SPY"], "SPDR S&P 500 ETF Trust")
+
+    def test_cache_is_not_pruned_when_a_ticker_leaves_the_universe(self):
+        self.write_cache({"SPY": "S", "AGG": "A", "AAPL": "P", "OLD": "Removed Ticker Inc."})
+        self.alpaca.add_named("AAPL", "P")
+        self.client.get("/api/universe/names")
+        self.assertIn("OLD", self.cache())
+
+    # -- add-validation --------------------------------------------------
+    def test_validate_returns_and_caches_name(self):
+        self.alpaca.add_named("AMD", "Advanced Micro Devices, Inc. Common Stock")
+        before = self.universe_snapshot()
+        data = self.client.post("/api/universe/validate", json={"ticker": "amd"}).get_json()
+        self.assertEqual(data["name"], "Advanced Micro Devices, Inc. Common Stock")
+        self.assertEqual(self.cache(), {"AMD": "Advanced Micro Devices, Inc. Common Stock"})
+        # Still exactly one asset call (the name reuses the existing lookup).
+        self.assertEqual(len(self.alpaca.asset_urls()), 1)
+        self.assertEqual(self.universe_snapshot(), before)
+
+    def test_validate_without_usable_name_returns_null_and_writes_nothing(self):
+        self.alpaca.add_good("NONM")     # add_good sets no "name" at all
+        data = self.client.post("/api/universe/validate", json={"ticker": "NONM"}).get_json()
+        self.assertIn("name", data)
+        self.assertIsNone(data["name"])
+        self.assertTrue(data["ok"])      # a missing name never fails validation
+        self.assertFalse(self.names_path.exists())
+
+        data = self.client.post("/api/universe/validate", json={"ticker": "ZZZZ"}).get_json()
+        self.assertIsNone(data["name"])  # 404 -> null
+        self.assertFalse(self.names_path.exists())
+
+    def test_validate_unchanged_name_does_not_rewrite_cache(self):
+        self.alpaca.add_named("AMD", "Advanced Micro Devices, Inc. Common Stock")
+        self.client.post("/api/universe/validate", json={"ticker": "AMD"})
+        old = time.time() - 3600
+        os.utime(self.names_path, (old, old))
+        before = self.names_path.stat().st_mtime_ns
+        self.client.post("/api/universe/validate", json={"ticker": "AMD"})
+        self.assertEqual(self.names_path.stat().st_mtime_ns, before)
+
+    def test_unwritable_cache_never_breaks_validation_or_backfill(self):
+        # Cache path is a directory -> every write fails with OSError.
+        self.names_path.mkdir()
+        self.alpaca.add_named("AMD", "Advanced Micro Devices, Inc. Common Stock")
+        self.alpaca.add_named("AAPL", "Apple Inc. Common Stock")
+        response = self.client.post("/api/universe/validate", json={"ticker": "AMD"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["name"], "Advanced Micro Devices, Inc. Common Stock")
+        data = self.client.get("/api/universe/names").get_json()
+        self.assertEqual(data["names"].get("AAPL"), "Apple Inc. Common Stock")
+
+    def test_markup_in_name_is_stored_verbatim_as_json_text(self):
+        # Names are data, never markup: the API returns the raw string in
+        # JSON and universe.js inserts it with textContent (see the static
+        # check below). Stored exactly as Alpaca returned it (decision 1).
+        evil = '<img src=x onerror="alert(1)">Evil & Co'
+        self.alpaca.add_named("EVIL", evil)
+        response = self.client.post("/api/universe/validate", json={"ticker": "EVIL"})
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertEqual(response.get_json()["name"], evil)
+        self.assertEqual(self.cache()["EVIL"], evil)
+
+
+class NamesCacheSafetyTests(unittest.TestCase):
+    """The cache can never be the file that restarts lean-trader."""
+
+    def test_cache_and_temp_names_are_not_the_watched_path(self):
+        unit = (REPO_ROOT / "services" / "universe-apply.path").read_text(encoding="utf-8")
+        watched = re.findall(r"^\s*Path\w+=(\S+)\s*$", unit, re.M)
+        self.assertEqual(watched, ["/var/lib/tradingpi/headline-news-pipeline/universe.json"])
+        try:
+            from web.app import create_app
+        except ImportError as exc:  # pragma: no cover - only without the venv
+            self.skipTest(f"web.app not importable here: {exc}")
+        app = create_app()
+        cache = Path(app.config["UNIVERSE_NAMES_CACHE_PATH"])
+        self.assertEqual(str(cache), "/var/lib/tradingpi/headline-news-pipeline/universe-names.json")
+        tmp = cache.with_suffix(cache.suffix + ".tmp")
+        for path in (cache, tmp):
+            self.assertNotIn(str(path), watched)
+            self.assertNotEqual(path, Path(app.config["UNIVERSE_CONFIG_PATH"]))
+
+    def test_universe_js_never_inserts_markup(self):
+        # Static guard for the textContent-only rule: no HTML-parsing sinks
+        # anywhere in the universe editor's script.
+        source = (REPO_ROOT / "web" / "static" / "js" / "universe.js").read_text(encoding="utf-8")
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)  # drop comments
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+                     "createContextualFragment", "DOMParser"):
+            self.assertNotIn(sink, code, f"{sink} found in universe.js")
 
 
 class SaveUniverseTests(UniverseApiTestBase):

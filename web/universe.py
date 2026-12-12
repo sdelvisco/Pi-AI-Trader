@@ -21,6 +21,12 @@ Deliberately NO third hardcoded copy of the ticker list lives here: when
 universe.json is missing or invalid, the portal shows the repo seed file
 config/universe.default.json instead (source "default").
 
+Display names (Settings table "Name" column) are cached in a SEPARATE file,
+universe-names.json in the same directory, shaped {"SPY": "<Alpaca asset
+name>", ...}. It is display-only: nothing but this module reads it, it is
+never part of universe.json, and its name differs from the file
+universe-apply.path watches, so writing it never restarts lean-trader.
+
 Only the Python standard library is used (urllib, zoneinfo), so this adds
 no package to the venv.
 """
@@ -28,6 +34,8 @@ no package to the venv.
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -283,15 +291,19 @@ def _auth_headers(env=os.environ) -> dict:
     return {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret, "Accept": "application/json"}
 
 
-def alpaca_get_json(url: str, env=os.environ):
+def alpaca_get_json(url: str, env=os.environ, timeout: float | None = None):
     """
     GETs url with Alpaca auth headers and returns (status_code, parsed_json).
     A 4xx/5xx is returned (not raised) so callers can treat 404 as "not
-    found". Network errors raise UniverseError. Tests patch this function.
+    found". Network errors (including a timeout) raise UniverseError.
+    timeout: seconds for this one call; None = ALPACA_HTTP_TIMEOUT_SECONDS.
+    The name backfill passes a shorter value. Tests patch this function.
     """
     request = urllib.request.Request(url, headers=_auth_headers(env), method="GET")
+    if timeout is None:
+        timeout = ALPACA_HTTP_TIMEOUT_SECONDS
     try:
-        with urllib.request.urlopen(request, timeout=ALPACA_HTTP_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, json.loads(response.read().decode("utf-8") or "null")
     except urllib.error.HTTPError as exc:
         # Body may be JSON ({"message": ...}) or empty; never fatal.
@@ -319,7 +331,10 @@ def validate_candidate(ticker: str, env=os.environ, logger=None) -> dict:
     Endpoints and field names verified against docs.alpaca.markets on
     2026-11-24 (see DEVIATIONS.md).
 
-    Returns {"ticker", "ok", "checks": [{"name", "ok", "detail"}]}.
+    Returns {"ticker", "ok", "name", "checks": [{"name", "ok", "detail"}]}.
+    "name" is the asset's display name from the same asset response (see
+    clean_asset_name), or None when Alpaca returned no usable name or the
+    asset was not found. It is informational only and never affects "ok".
     Raises UniverseError for configuration problems (missing env vars,
     malformed base URL) or when Alpaca cannot be reached.
     """
@@ -331,6 +346,8 @@ def validate_candidate(ticker: str, env=os.environ, logger=None) -> dict:
 
     quoted = urllib.parse.quote(ticker, safe="")
     checks = []
+    # Display name taken from the asset response below (no extra call).
+    name = None
 
     # -- Checks 1 and 2: asset lookup ------------------------------------
     status, asset = alpaca_get_json(f"{base_url}/v2/assets/{quoted}", env)
@@ -341,6 +358,8 @@ def validate_candidate(ticker: str, env=os.environ, logger=None) -> dict:
         message = asset.get("message") if isinstance(asset, dict) else None
         raise UniverseError(f"Alpaca asset lookup for {ticker} failed with HTTP {status}" + (f": {message}" if message else "."))
     else:
+        # Reuse this response for the Name column (display only).
+        name = clean_asset_name(asset.get("name"))
         problems = []
         if asset.get("status") != "active":
             problems.append(f"status is {asset.get('status')!r}, not 'active'")
@@ -381,7 +400,265 @@ def validate_candidate(ticker: str, env=os.environ, logger=None) -> dict:
             "detail": f"No positive price on the free IEX feed (HTTP {status}).",
         })
 
-    return {"ticker": ticker, "ok": all(c["ok"] for c in checks), "checks": checks}
+    return {"ticker": ticker, "ok": all(c["ok"] for c in checks), "name": name, "checks": checks}
+
+
+# ---------------------------------------------------------------------------
+# Display names (Settings table "Name" column)
+#
+# Names come from the "name" field of Alpaca's asset object
+# (GET {trading base}/v2/assets/{symbol}). docs.alpaca.markets (checked
+# 2026-12-12) lists it as a required string, minLength 1, "The official
+# name of the asset", e.g. "Apple Inc. Common Stock". The name is shown
+# exactly as returned (owner decision 1); anything that is not a usable
+# string is treated as "no name" (see clean_asset_name).
+#
+# Cache file: universe-names.json next to universe.json, shaped
+# {"SPY": "SPDR S&P 500 ETF Trust", ...}. Rules:
+#   - read fail-safe: missing / unreadable / malformed / wrong shape -> {}
+#   - written atomically (temp + rename), only when a NEW name was found
+#   - a failed lookup is never written (only in-memory, briefly; below)
+#   - never pruned when a ticker is removed (tiny; removals can be undone)
+#   - universe.json is never read for writing or touched by any of this
+# ---------------------------------------------------------------------------
+
+# A name longer than this is treated as "no name" (owner rule V1).
+ASSET_NAME_MAX_LENGTH = 200
+
+# Per-call timeout for a backfill lookup. Shorter than the 10 s used by the
+# add/save checks: the backfill is a nice-to-have and must not hang.
+NAME_LOOKUP_TIMEOUT_SECONDS = 3
+
+# Total wall-clock budget for ONE backfill request. No new lookup is started
+# unless it could finish (timeout included) inside the budget, so a single
+# request returns in about this long even if Alpaca is hanging.
+NAME_BACKFILL_BUDGET_SECONDS = 10
+
+# Minimum spacing between backfill lookups: at most ~100 calls per minute
+# from this feature. Alpaca's current docs do not publish a fixed Trading
+# API limit (checked 2026-12-12); 200/min is the commonly cited figure, so
+# this stays at half of that. Requests are also serialized (lock below),
+# so two open browser tabs cannot double the rate.
+NAME_LOOKUP_MIN_INTERVAL_SECONDS = 0.6
+
+# After a failed lookup, do not retry that ticker for this long. Kept in
+# memory only (lost on lean-web restart) -- never persisted as a name.
+NAME_FAILURE_RETRY_SECONDS = 600
+
+# Serializes the cache file's read-modify-write inside this process.
+_names_file_lock = threading.Lock()
+
+# Allows one backfill run at a time (a second one returns "busy" at once).
+# Separate from the file lock so an add-validation never waits behind a
+# running backfill.
+_backfill_lock = threading.Lock()
+
+# ticker -> time.monotonic() of its last failed lookup (in memory only).
+_name_failures: dict[str, float] = {}
+
+
+def clean_asset_name(value) -> str | None:
+    """
+    Returns value unchanged when it is a usable display name, else None.
+    Usable = a string that is not empty/whitespace-only and is at most
+    ASSET_NAME_MAX_LENGTH characters. The text is NOT otherwise altered
+    (owner decision 1: Alpaca's name exactly as returned); the browser
+    inserts it with textContent only, so markup in it is shown as text.
+    """
+    if not isinstance(value, str):
+        return None
+    if not value.strip() or len(value) > ASSET_NAME_MAX_LENGTH:
+        return None
+    return value
+
+
+def read_names_cache(path: Path) -> dict[str, str]:
+    """
+    Reads the names cache. Never raises: a missing, unreadable, malformed or
+    non-object file is treated as empty, and individual entries whose key is
+    not a valid ticker or whose value is not a usable name are dropped.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # ValueError covers JSONDecodeError and UnicodeDecodeError.
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    names = {}
+    for ticker, name in data.items():
+        cleaned = clean_asset_name(name)
+        if is_valid_ticker_syntax(ticker) and cleaned is not None:
+            names[ticker] = cleaned
+    return names
+
+
+def write_names_cache_atomic(path: Path, names: dict[str, str]) -> None:
+    """
+    Writes the names cache with temp-file-then-rename, the same approach as
+    write_universe_atomic(). The temp file is "universe-names.json.tmp";
+    neither name is the universe.json path that universe-apply.path watches.
+    Raises OSError on failure (callers log it and carry on).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        # Sorted keys keep the file stable and diff-friendly.
+        json.dump(names, fh, indent=2, sort_keys=True, ensure_ascii=False)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp_path.replace(path)
+
+
+def store_names(path: Path, new_names: dict[str, str], logger=None) -> None:
+    """
+    Merges new_names into the cache file and writes it -- but only when at
+    least one entry is new or different, so nothing is rewritten when
+    nothing changed. Entries that are not usable names are ignored. A write
+    failure is logged, never raised: names are display-only.
+    """
+    usable = {t: n for t, n in new_names.items()
+              if is_valid_ticker_syntax(t) and clean_asset_name(n) is not None}
+    if not usable:
+        return
+    with _names_file_lock:
+        current = read_names_cache(path)
+        if all(current.get(t) == n for t, n in usable.items()):
+            return
+        current.update(usable)
+        try:
+            write_names_cache_atomic(path, current)
+        except OSError as exc:
+            if logger is not None:
+                logger.warning("Could not write universe names cache %s: %s", path, exc)
+
+
+def fetch_asset_name(ticker: str, base_url: str, env=os.environ,
+                     timeout: float = NAME_LOOKUP_TIMEOUT_SECONDS) -> str | None:
+    """
+    Looks up ONE ticker's display name with the same asset call that
+    validate_candidate() uses (GET {base_url}/v2/assets/{symbol}).
+    Returns the cleaned name, or None for any failure: 404, other HTTP
+    status, unexpected body, unusable name, timeout or network error.
+    Never raises for those, so one bad ticker cannot abort a backfill.
+    Raises ValueError if ticker is not an upper-case valid symbol: only
+    those may be used to build a URL.
+    """
+    if not is_valid_ticker_syntax(ticker):
+        raise ValueError(f"refusing to look up invalid ticker {ticker!r}")
+    quoted = urllib.parse.quote(ticker, safe="")
+    try:
+        status, asset = alpaca_get_json(f"{base_url}/v2/assets/{quoted}", env, timeout=timeout)
+    except UniverseError:
+        # Unreachable / timed out. The message holds the host only.
+        return None
+    if status != 200 or not isinstance(asset, dict):
+        return None
+    return clean_asset_name(asset.get("name"))
+
+
+def backfill_names(tickers: list[str], cache_path: Path, env=os.environ, logger=None,
+                   budget_seconds: float = NAME_BACKFILL_BUDGET_SECONDS,
+                   clock=time.monotonic, sleep=time.sleep) -> dict:
+    """
+    Looks up names for tickers that have none cached, within one time
+    budget, and caches the ones found. Used by GET /api/universe/names.
+
+    Returns:
+      names      -- {ticker: name} for every ticker in `tickers` that now has
+                    a cached name (missing ones are simply absent)
+      looked_up  -- how many Alpaca calls this request made
+      failed     -- tickers whose lookup failed this time (not cached;
+                    skipped for NAME_FAILURE_RETRY_SECONDS)
+      skipped    -- tickers not tried because they failed recently
+      remaining  -- tickers not tried because the budget ran out; the
+                    browser calls again while this is non-empty
+      busy       -- True when another backfill was already running (nothing
+                    was looked up by this request)
+      error      -- configuration problem that stopped all lookups, or None
+
+    Properties: never touches universe.json; one failure does not stop the
+    others; failed lookups are never written; the cache is written once,
+    at the end, and only if something new was found.
+    clock/sleep are injectable for tests.
+    """
+    result = {"names": {}, "looked_up": 0, "failed": [], "skipped": [], "remaining": [],
+              "busy": False, "error": None}
+    # Only syntactically valid, unique tickers are considered (they come from
+    # effective_universe, which already validated them; this is belt and braces).
+    wanted = []
+    for ticker in tickers:
+        if is_valid_ticker_syntax(ticker) and ticker not in wanted:
+            wanted.append(ticker)
+
+    cached = read_names_cache(cache_path)
+    missing = [t for t in wanted if t not in cached]
+    result["names"] = {t: cached[t] for t in wanted if t in cached}
+    if not missing:
+        return result
+
+    # One backfill at a time. A second tab gets the cached names back
+    # immediately instead of queueing (and doubling the Alpaca call rate).
+    if not _backfill_lock.acquire(blocking=False):
+        result["busy"] = True
+        result["remaining"] = missing
+        return result
+    found: dict[str, str] = {}
+    try:
+        try:
+            base_url, _ = resolve_trading_base_url(env)
+            _auth_headers(env)  # fail fast (once) if keys are missing
+        except UniverseError as exc:
+            result["error"] = str(exc)
+            result["remaining"] = missing
+            return result
+
+        started = clock()
+        last_call = None
+        for ticker in missing:
+            # Skip tickers that failed recently (in-memory, not persisted).
+            failed_at = _name_failures.get(ticker)
+            if failed_at is not None and clock() - failed_at < NAME_FAILURE_RETRY_SECONDS:
+                result["skipped"].append(ticker)
+                continue
+            # Throttle: keep calls at least MIN_INTERVAL apart.
+            if last_call is not None:
+                wait = NAME_LOOKUP_MIN_INTERVAL_SECONDS - (clock() - last_call)
+                if wait > 0:
+                    sleep(wait)
+            # Budget: only start a call that could finish inside it.
+            if clock() - started + NAME_LOOKUP_TIMEOUT_SECONDS > budget_seconds:
+                result["remaining"].append(ticker)
+                continue
+            last_call = clock()
+            name = fetch_asset_name(ticker, base_url, env, timeout=NAME_LOOKUP_TIMEOUT_SECONDS)
+            result["looked_up"] += 1
+            if name is None:
+                _name_failures[ticker] = clock()
+                result["failed"].append(ticker)
+            else:
+                _name_failures.pop(ticker, None)
+                found[ticker] = name
+        # Written while still holding the backfill lock, so a second run
+        # cannot start until these names are on disk.
+        if found:
+            store_names(cache_path, found, logger)
+            result["names"].update(found)
+    finally:
+        _backfill_lock.release()
+
+    if logger is not None:
+        logger.info("Universe names backfill: %d looked up, %d found, %d failed, %d skipped, %d remaining",
+                    result["looked_up"], len(found), len(result["failed"]), len(result["skipped"]),
+                    len(result["remaining"]))
+    return result
+
+
+def reset_name_failures() -> None:
+    """Forgets in-memory lookup failures (used by tests)."""
+    _name_failures.clear()
 
 
 def count_open_orders(env=os.environ) -> int:
