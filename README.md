@@ -87,7 +87,6 @@ Pi-AI-Trader/
 │   Note: LEAN engine itself is built at /opt/lean-engine/ (outside this repo)
 │   Configuration: /opt/lean-engine/Launcher/bin/Release/config.json
 │
-├── .github/workflows/deploy.yml    # GitHub Actions: on push to main, SSH to the Pi and run `make all`
 ├── venv/                           # Python virtual environment (git-ignored)
 ├── Makefile                        # build / deploy / verify / all / force-rebalance
 ├── Pi-AI-Trader.sln                # Solution file (references DualMomentumV2.csproj only)
@@ -267,13 +266,25 @@ Run these targets from the repo root on the Pi (`~/Pi-AI-Trader`).
 
 **Both DLLs must be deployed.** `DualMomentumV2.csproj` has a `ProjectReference` to `Intelligence/Intelligence.csproj`, so the build outputs `PiAiTrader.Intelligence.dll` next to `DualMomentumV2.dll`. If only the strategy DLL is copied, LEAN fails to load it.
 
-**Passwordless sudo is required** for `make deploy` (and therefore for `make all` and GitHub Actions). The exact `/etc/sudoers.d/pi-admin-lean` rules are listed in the header comment of the [`Makefile`](Makefile): the two DLL copies, `render_lean_config.py`, `systemctl restart`/`start lean-trader`, and `systemctl stop`/`start universe-apply.path` (used only when seeding a missing universe file while the watcher runs).
+**Passwordless sudo is required** for `make deploy` (and therefore for `make all`), so that the deploy runs non-interactively and does not stop at a sudo password prompt partway through. The exact `/etc/sudoers.d/pi-admin-lean` rules are listed in the header comment of the [`Makefile`](Makefile): the two DLL copies, `render_lean_config.py`, `systemctl restart`/`start lean-trader`, and `systemctl stop`/`start universe-apply.path` (used only when seeding a missing universe file while the watcher runs).
 
-### Automatic deployment (GitHub Actions)
+### Deploying changes (manual, on the Pi)
 
-[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) runs on every push to `main`. It SSHes into the Pi as `pi-admin`, runs `git fetch origin main && git checkout main && git reset --hard origin/main` in `~/Pi-AI-Trader`, then runs `make all`. A final step reports whether `lean-trader` is active. It requires a `PI_SSH_KEY` repository secret whose public key is in `pi-admin`'s `~/.ssh/authorized_keys`, plus the sudoers rules above.
+There is **no automatic deployment**. Merging a pull request into `main` does not deploy, build or restart anything on the Pi; nothing running changes until you pull and deploy by hand. (An earlier GitHub Actions workflow tried to SSH to the Pi from a GitHub-hosted runner, which cannot reach the Pi's private LAN address. It never worked and was removed; see DEVIATIONS.md, 2026-12-12.)
 
-The workflow only rebuilds and restarts `lean-trader` (and seeds `universe.json` if it is missing). It does **not** restart `lean-web`, rebuild/restart `headline-news-pipeline`, or install the `universe-apply` units; see below.
+On the Pi, as `pi-admin`:
+
+```bash
+cd ~/Pi-AI-Trader && git pull && make build && make deploy && make verify
+```
+
+`make all` runs the same `build` → `deploy` → `verify` sequence, so `cd ~/Pi-AI-Trader && git pull && make all` is equivalent.
+
+This only rebuilds and restarts `lean-trader` (and seeds `universe.json` if it is missing). It does **not** restart `lean-web`, rebuild/restart `headline-news-pipeline`, or install the `universe-apply` units; see below. In particular, if the pull changed anything under `web/`, restart the dashboard by hand:
+
+```bash
+sudo systemctl restart lean-web
+```
 
 ---
 

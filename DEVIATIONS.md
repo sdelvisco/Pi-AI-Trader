@@ -1692,3 +1692,47 @@ The following cosmetic issues were resolved by updates to `web/templates/dashboa
   scheme+host but no key values.
 
 *Last updated: 2026-11-25*
+
+---
+
+## 2026-12-12: GitHub Actions auto-deploy removed; deploys are manual
+
+### The workflow never worked
+- **What it was:** `.github/workflows/deploy.yml` ran on every push to `main` on a
+  GitHub-hosted runner (`runs-on: ubuntu-latest`) and tried to SSH to
+  `pi-admin@192.168.1.231` to run `git reset --hard origin/main` and `make all`.
+- **Why it failed:** `192.168.1.231` is a private LAN address. A GitHub-hosted runner is in
+  GitHub's cloud and cannot reach it. The run logs from 2026-12-11 show
+  `ssh: connect to host 192.168.1.231 port 22: Connection timed out` (exit 255); earlier runs
+  failed the same way. No run ever deployed anything.
+- **Why it looked green:** the final "Report service status" step ended in `|| true`, so it
+  reported success even though the SSH connection had failed.
+- **What actually happened instead:** every deploy so far was done by hand on the Pi.
+
+### Decision (owner, 2026-12-11)
+- The workflow file is deleted (the `.github/` directory held nothing else and is gone too).
+- Deploys stay manual. No self-hosted runner, VPN tunnel or other replacement automation is
+  added: the repository is public, and a runner on the Pi would effectively hold `pi-admin`'s
+  sudo rights on a machine that holds trading credentials.
+- The sudoers rules in the Makefile header are unchanged. `make deploy` still needs them so
+  that it runs non-interactively.
+- **Outside the repo (owner):** the `PI_SSH_KEY` GitHub Actions secret and the matching public
+  key in `pi-admin`'s `~/.ssh/authorized_keys` on the Pi are being removed by the owner.
+
+### Manual deploy procedure
+On the Pi, as `pi-admin`:
+```bash
+cd ~/Pi-AI-Trader && git pull && make build && make deploy && make verify
+```
+(`make all` is the same `build` → `deploy` → `verify` sequence.) This does not restart
+`lean-web`; after a pull that changes `web/`, run `sudo systemctl restart lean-web`.
+
+### Consequence
+- **Merging to `main` does NOT deploy or restart anything on the Pi.** A merge changes
+  nothing that is running until the owner pulls and deploys by hand.
+- Earlier entries in this file that say the workflow deploys on push are wrong and are left
+  as written (this log is append-only): "Automated deployment pipeline (added 2026-05-05)",
+  the GitHub Actions remark under "Seeding without a second restart" (2026-11-24), and the
+  "Deployment note" under "Validation status" (2026-11-24). This entry supersedes them.
+
+*Last updated: 2026-12-12*
